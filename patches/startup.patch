@@ -1,81 +1,19 @@
 diff --git a/src/download.rs b/src/download.rs
-index bcbd2a2..ae4e284 100644
+index bcbd2a2..4d67f73 100644
 --- a/src/download.rs
 +++ b/src/download.rs
-@@ -173,6 +173,7 @@ fn id_of(v: &Value) -> String {
- /// window 0 (512 KB prime + 512 KB remainder), so steady-state throughput is
- /// untouched — 256 KB was one part more per window 0 for no extra benefit.
- const PRIME_BYTES: u64 = 512 * 1024;
-+const FLAC_START_BYTES: u64 = 256 * 1024;
- 
- /// `(skip0, prime_want)` — how much to pull from `aligned` so a body that must
- /// start at `start` can be produced.
-@@ -191,8 +192,11 @@ const PRIME_BYTES: u64 = 512 * 1024;
- ///
- /// Every player probes the tail before it starts (MP4 `moov`, Matroska `Cues`),
- /// so that is what made playback stall right after the first request.
--fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u64) {
--    let prime = total.min(PRIME_BYTES);
-+fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64, flac: bool) -> (u64, u64) {
-+    // FLAC begins with its stream metadata. One smaller part is enough to start
-+    // delivering audio; the existing pipeline finishes the first window in order.
-+    let target = if flac && start == 0 { FLAC_START_BYTES } else { PRIME_BYTES };
-+    let prime = total.min(target);
-     let skip0 = start.saturating_sub(aligned);
- 
-     // Round the head up to a whole part (`MAX_CHUNK`, 512 KB — the largest part
-@@ -2091,7 +2095,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
-     // A Range request looked fine only because there `total` was already small.
-     // See `prime_window()`: the priming fetch must cross the `skip0` gap between
-     // `aligned` and `start`, or the prime is discarded and the tail range stalls.
--    let (skip0, prime_want) = prime_window(start, aligned, total, file_size);
-+    let flac = file_name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("flac"))
-+        || file_mime.eq_ignore_ascii_case("audio/flac")
-+        || file_mime.eq_ignore_ascii_case("audio/x-flac");
-+    let (skip0, prime_want) = prime_window(start, aligned, total, file_size, flac);
-     let _ = skip0;
-     // How many times a saturated connection has already been waited out — see
-     // the `GATE_BUSY_PREFIX` arm below.
-@@ -3091,6 +3098,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+@@ -3090,7 +3090,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+             "Access-Control-Expose-Headers",
              "Accept-Ranges, Content-Range, Content-Length, Content-Type",
          )
-         .header("X-Accel-Buffering", "no");
-+    if flac {
-+        builder = builder.header("Server-Timing", format!("audio-start;dur={}", started.elapsed().as_millis()));
-+    }
+-        .header("X-Accel-Buffering", "no");
++        .header("X-Accel-Buffering", "no")
++        .header("Server-Timing", format!(
++            "audio-start;dur={}, audio-prime;desc=\"{}\"", started.elapsed().as_millis(), prime_want
++        ));
      if range.is_some() {
          builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_size));
      }
-@@ -3163,7 +3173,7 @@ mod tests {
-     fn plan_for(start: u64, end: u64) -> (u64, u64, u64) {
-         let aligned = (start / crate::telegram::MB) * crate::telegram::MB;
-         let total = end - start + 1;
--        let (skip0, prime_want) = prime_window(start, aligned, total, REAL_SIZE);
-+        let (skip0, prime_want) = prime_window(start, aligned, total, REAL_SIZE, false);
-         // The prime is served from `aligned`, so the body can start only if it
-         // reaches `start`; anything less discards the whole prime (the bug).
-         assert!(
-@@ -3246,6 +3256,20 @@ mod tests {
-         assert_eq!(MAX_CHUNK % MIN_CHUNK, 0);
-     }
- 
-+    #[test]
-+    fn flac_primes_less_at_the_start_and_keeps_existing_seek_alignment() {
-+        use crate::telegram::{MAX_CHUNK, MB, MIN_CHUNK};
-+
-+        assert_eq!(prime_window(0, 0, MB, REAL_SIZE, true), (0, FLAC_START_BYTES));
-+        assert_eq!(prime_window(0, 0, MB, REAL_SIZE, false), (0, MAX_CHUNK));
-+        assert_eq!(prime_window(0, 0, 42, REAL_SIZE, true), (0, MIN_CHUNK));
-+        let start = MB + 731_123;
-+        assert_eq!(
-+            prime_window(start, MB, MB, REAL_SIZE, true),
-+            prime_window(start, MB, MB, REAL_SIZE, false),
-+        );
-+    }
-+
-     /// Ties the real player shapes to whether the split engages at all. A byte-0
-     /// prefix is the one everyday case that gets no benefit, and saying so here
-     /// stops a future "this did nothing" report from looking like a regression.
 diff --git a/src/pocket_external.rs b/src/pocket_external.rs
 index 1dedd3d..0534029 100644
 --- a/src/pocket_external.rs
