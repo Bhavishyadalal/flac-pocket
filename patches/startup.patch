@@ -1,0 +1,233 @@
+diff --git a/src/download.rs b/src/download.rs
+index bcbd2a2..ae4e284 100644
+--- a/src/download.rs
++++ b/src/download.rs
+@@ -173,6 +173,7 @@ fn id_of(v: &Value) -> String {
+ /// window 0 (512 KB prime + 512 KB remainder), so steady-state throughput is
+ /// untouched — 256 KB was one part more per window 0 for no extra benefit.
+ const PRIME_BYTES: u64 = 512 * 1024;
++const FLAC_START_BYTES: u64 = 256 * 1024;
+ 
+ /// `(skip0, prime_want)` — how much to pull from `aligned` so a body that must
+ /// start at `start` can be produced.
+@@ -191,8 +192,11 @@ const PRIME_BYTES: u64 = 512 * 1024;
+ ///
+ /// Every player probes the tail before it starts (MP4 `moov`, Matroska `Cues`),
+ /// so that is what made playback stall right after the first request.
+-fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64) -> (u64, u64) {
+-    let prime = total.min(PRIME_BYTES);
++fn prime_window(start: u64, aligned: u64, total: u64, file_size: u64, flac: bool) -> (u64, u64) {
++    // FLAC begins with its stream metadata. One smaller part is enough to start
++    // delivering audio; the existing pipeline finishes the first window in order.
++    let target = if flac && start == 0 { FLAC_START_BYTES } else { PRIME_BYTES };
++    let prime = total.min(target);
+     let skip0 = start.saturating_sub(aligned);
+ 
+     // Round the head up to a whole part (`MAX_CHUNK`, 512 KB — the largest part
+@@ -2091,7 +2095,10 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+     // A Range request looked fine only because there `total` was already small.
+     // See `prime_window()`: the priming fetch must cross the `skip0` gap between
+     // `aligned` and `start`, or the prime is discarded and the tail range stalls.
+-    let (skip0, prime_want) = prime_window(start, aligned, total, file_size);
++    let flac = file_name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("flac"))
++        || file_mime.eq_ignore_ascii_case("audio/flac")
++        || file_mime.eq_ignore_ascii_case("audio/x-flac");
++    let (skip0, prime_want) = prime_window(start, aligned, total, file_size, flac);
+     let _ = skip0;
+     // How many times a saturated connection has already been waited out — see
+     // the `GATE_BUSY_PREFIX` arm below.
+@@ -3091,6 +3098,9 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+             "Accept-Ranges, Content-Range, Content-Length, Content-Type",
+         )
+         .header("X-Accel-Buffering", "no");
++    if flac {
++        builder = builder.header("Server-Timing", format!("audio-start;dur={}", started.elapsed().as_millis()));
++    }
+     if range.is_some() {
+         builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_size));
+     }
+@@ -3163,7 +3173,7 @@ mod tests {
+     fn plan_for(start: u64, end: u64) -> (u64, u64, u64) {
+         let aligned = (start / crate::telegram::MB) * crate::telegram::MB;
+         let total = end - start + 1;
+-        let (skip0, prime_want) = prime_window(start, aligned, total, REAL_SIZE);
++        let (skip0, prime_want) = prime_window(start, aligned, total, REAL_SIZE, false);
+         // The prime is served from `aligned`, so the body can start only if it
+         // reaches `start`; anything less discards the whole prime (the bug).
+         assert!(
+@@ -3246,6 +3256,20 @@ mod tests {
+         assert_eq!(MAX_CHUNK % MIN_CHUNK, 0);
+     }
+ 
++    #[test]
++    fn flac_primes_less_at_the_start_and_keeps_existing_seek_alignment() {
++        use crate::telegram::{MAX_CHUNK, MB, MIN_CHUNK};
++
++        assert_eq!(prime_window(0, 0, MB, REAL_SIZE, true), (0, FLAC_START_BYTES));
++        assert_eq!(prime_window(0, 0, MB, REAL_SIZE, false), (0, MAX_CHUNK));
++        assert_eq!(prime_window(0, 0, 42, REAL_SIZE, true), (0, MIN_CHUNK));
++        let start = MB + 731_123;
++        assert_eq!(
++            prime_window(start, MB, MB, REAL_SIZE, true),
++            prime_window(start, MB, MB, REAL_SIZE, false),
++        );
++    }
++
+     /// Ties the real player shapes to whether the split engages at all. A byte-0
+     /// prefix is the one everyday case that gets no benefit, and saying so here
+     /// stops a future "this did nothing" report from looking like a regression.
+diff --git a/src/pocket_external.rs b/src/pocket_external.rs
+index 1dedd3d..0534029 100644
+--- a/src/pocket_external.rs
++++ b/src/pocket_external.rs
+@@ -1,5 +1,6 @@
+ use std::{collections::HashSet, net::{IpAddr, SocketAddr}, time::Duration};
+ 
++use futures_util::{stream::FuturesUnordered, StreamExt};
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+@@ -7,6 +8,7 @@ use url::{Host, Url};
+ 
+ const MAX_SOURCES: usize = 6;
+ const MAX_JSON: usize = 512 * 1024;
++const EXTERNAL_SEARCH_GRACE: Duration = Duration::from_millis(350);
+ static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+ 
+ #[derive(Clone, Deserialize, Serialize)]
+@@ -212,24 +214,56 @@ fn usable_id(id: &str) -> bool {
+         && !id.chars().any(char::is_control)
+ }
+ 
+-pub async fn search(query: &str, quality: &str, only: &str) -> (Vec<Value>, bool) {
++pub async fn search(
++    query: &str,
++    quality: &str,
++    only: &str,
++    local_ready: tokio::sync::oneshot::Receiver<()>,
++) -> (Vec<Value>, bool) {
+     if query.trim().is_empty() || only == "pencari" { return (vec![], false); }
+     let mut ids = HashSet::new();
+-    let pending = sources().into_iter().filter(|source| only.is_empty() || only == source.id)
++    let mut pending: FuturesUnordered<_> = sources().into_iter().filter(|source| only.is_empty() || only == source.id)
+         .filter(|source| ids.insert(source.id.clone()))
+-        .map(|source| async move {
+-            let mut url = endpoint(&normalize(&source.base).ok()?, &["search"])?;
+-            url.query_pairs_mut().append_pair("q", query).append_pair("quality", &requested_quality(quality));
+-            let data = get_json(url).await?;
+-            Some(data["tracks"].as_array()?.iter().take(18)
+-                .filter_map(|track| upstream_track(&source, track)).collect::<Vec<_>>())
+-        });
+-    let mut tracks = Vec::new();
++        .enumerate()
++        .map(|(index, source)| async move {
++            let rows = async {
++                let mut url = endpoint(&normalize(&source.base).ok()?, &["search"])?;
++                url.query_pairs_mut().append_pair("q", query).append_pair("quality", &requested_quality(quality));
++                let data = get_json(url).await?;
++                Some(data["tracks"].as_array()?.iter().take(18)
++                    .filter_map(|track| upstream_track(&source, track)).collect::<Vec<_>>())
++            }.await;
++            (index, rows)
++        })
++        .collect();
++    let deadline = async {
++        if local_ready.await.is_ok() {
++            tokio::time::sleep(EXTERNAL_SEARCH_GRACE).await;
++        } else {
++            // External-only requests and searches without a local hit keep the
++            // external providers' full timeouts.
++            std::future::pending::<()>().await;
++        }
++    };
++    tokio::pin!(deadline);
++    let mut completed = Vec::new();
+     let mut partial = false;
+-    for result in futures_util::future::join_all(pending).await {
+-        match result { Some(rows) => tracks.extend(rows), None => partial = true }
++    loop {
++        tokio::select! {
++            biased;
++            result = pending.next() => match result {
++                Some((index, Some(rows))) => completed.push((index, rows)),
++                Some((_, None)) => partial = true,
++                None => break,
++            },
++            () = &mut deadline => {
++                partial = true;
++                break;
++            }
++        }
+     }
+-    (tracks, partial)
++    completed.sort_by_key(|(index, _)| *index);
++    (completed.into_iter().flat_map(|(_, rows)| rows).collect(), partial)
+ }
+ 
+ pub async fn stream(id: &str, quality: &str) -> Option<Value> {
+diff --git a/src/routes.rs b/src/routes.rs
+index 2800d05..e770e8b 100644
+--- a/src/routes.rs
++++ b/src/routes.rs
+@@ -1705,10 +1705,18 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
+             let q: String = q.chars().take(180).collect();
+             let only = ctx.qs("source");
+             let quality = ctx.qs("quality");
++            let (local_ready, wait_for_local) = tokio::sync::oneshot::channel();
+             let local = async {
+-                if only.is_empty() || only == "pencari" { music_search(&q, 30).await } else { vec![] }
++                let rows = if only.is_empty() || only == "pencari" { music_search(&q, 30).await } else { vec![] };
++                if public_music && only.is_empty() && local_lossless_match(&rows, &q, &quality) {
++                    let _ = local_ready.send(());
++                }
++                rows
+             };
+-            let (rows, (external, partial)) = tokio::join!(local, crate::pocket_external::search(&q, &quality, &only));
++            let (rows, (external, partial)) = tokio::join!(
++                local,
++                crate::pocket_external::search(&q, &quality, &only, wait_for_local),
++            );
+             // A song the catalogue holds no LOSSLESS copy of is what the backfill
+             // EXISTS for — and the trigger is now the CATALOGUE, not the client's
+             // request.
+@@ -8800,6 +8808,40 @@ fn tier_satisfied(rows: &[Value], quality: &str) -> bool {
+     }
+ }
+ 
++fn local_lossless_match(rows: &[Value], query: &str, quality: &str) -> bool {
++    if !matches!(want_of(quality), Some(Want::HiRes | Want::Lossless)) {
++        return false;
++    }
++    fn normalize(text: &str) -> String {
++        text.to_lowercase()
++            .split(|c: char| !c.is_alphanumeric())
++            .filter(|word| !word.is_empty())
++            .collect::<Vec<_>>()
++            .join(" ")
++    }
++    let query = normalize(query);
++    rows.iter().any(|row| {
++        let title = normalize(&str_at(row, "title"));
++        let credits = str_at(row, "artist");
++        let artist = normalize(credits.split([',', '&', ';']).next().unwrap_or(""));
++        !title.is_empty() && !artist.is_empty()
++            && (query == format!("{artist} {title}") || query == format!("{title} {artist}"))
++            && tier_satisfied(std::slice::from_ref(row), quality)
++    })
++}
++
++#[cfg(test)]
++#[test]
++fn pocket_search_waits_for_external_sources_without_a_local_recording_match() {
++    let rows = [serde_json::json!({
++        "title": "One Kiss", "artist": "Calvin Harris, Dua Lipa",
++        "format": "flac", "duration": 214, "size": 28_000_000,
++    })];
++    assert!(local_lossless_match(&rows, "Calvin Harris One Kiss", "LOSSLESS"));
++    assert!(!local_lossless_match(&rows, "One Kiss", "LOSSLESS"));
++    assert!(!local_lossless_match(&rows, "Calvin Harris One Kiss Remix", "LOSSLESS"));
++}
++
+ fn rank_for_tier(tracks: Vec<Value>, quality: &str) -> Vec<Value> {
+     let Some(want) = want_of(quality) else {
+         return tracks;
