@@ -1,0 +1,55 @@
+diff --git a/src/download.rs b/src/download.rs
+index 4d67f73..6803078 100644
+--- a/src/download.rs
++++ b/src/download.rs
+@@ -2907,9 +2907,25 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+                 loop {
+                     let (client, gate) = entry.pick_slot();
+                     let target = target_shared.read().await.clone();
+-                    match crate::telegram::fetch_range_gated(&client, gate.as_ref(), &target, p, w)
+-                        .await
+-                    {
++                    let fetched = tokio::time::timeout(
++                        std::time::Duration::from_secs(12),
++                        crate::telegram::fetch_range_gated(&client, gate.as_ref(), &target, p, w),
++                    )
++                    .await;
++                    let fetched = match fetched {
++                        Ok(Ok(bytes)) if bytes.len() as u64 != w => Err(crate::telegram::GramErr {
++                            message: "incomplete audio window".into(),
++                            transport: true,
++                            ..Default::default()
++                        }),
++                        Ok(result) => result,
++                        Err(_) => Err(crate::telegram::GramErr {
++                            message: "audio window timed out".into(),
++                            transport: true,
++                            ..Default::default()
++                        }),
++                    };
++                    match fetched {
+                         Ok(v) => return (i, Ok(v)),
+                         Err(e) => {
+                             // A DEAD REFERENCE MID-BODY IS RECOVERABLE — refresh it
+@@ -3030,6 +3046,7 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+                             &short_code_for_task,
+                             info,
+                         );
++                        let _ = tx.send(Err(std::io::Error::other(e.message))).await;
+                         return;
+                     }
+             };
+@@ -3049,6 +3066,13 @@ pub async fn handle_download(state: &Arc<AppState>, ctx: &ReqCtx, signed_music:
+                 break;
+             }
+         }
++        if remaining != 0 {
++            let _ = tx.send(Err(std::io::Error::new(
++                std::io::ErrorKind::UnexpectedEof,
++                "audio stream ended before the requested range completed",
++            ))).await;
++            return;
++        }
+         // Persist the id that worked so the next Range starts from a live
+         // reference (backend.php writes `verified_at` for the same reason).
+         //
