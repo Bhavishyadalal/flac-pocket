@@ -15,7 +15,7 @@ index bcbd2a2..4d67f73 100644
          builder = builder.header(header::CONTENT_RANGE, format!("bytes {}-{}/{}", start, end, file_size));
      }
 diff --git a/src/pocket_external.rs b/src/pocket_external.rs
-index 1dedd3d..0534029 100644
+index 1dedd3d..1791ee5 100644
 --- a/src/pocket_external.rs
 +++ b/src/pocket_external.rs
 @@ -1,5 +1,6 @@
@@ -29,7 +29,7 @@ index 1dedd3d..0534029 100644
  
  const MAX_SOURCES: usize = 6;
  const MAX_JSON: usize = 512 * 1024;
-+const EXTERNAL_SEARCH_GRACE: Duration = Duration::from_millis(350);
++const EXTERNAL_SEARCH_GRACE: Duration = Duration::from_millis(250);
  static UPDATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
  
  #[derive(Clone, Deserialize, Serialize)]
@@ -104,7 +104,7 @@ index 1dedd3d..0534029 100644
  
  pub async fn stream(id: &str, quality: &str) -> Option<Value> {
 diff --git a/src/routes.rs b/src/routes.rs
-index 2800d05..e770e8b 100644
+index 2800d05..8febe06 100644
 --- a/src/routes.rs
 +++ b/src/routes.rs
 @@ -1705,10 +1705,18 @@ pub async fn handle(state: Arc<AppState>, req: Request<Body>) -> Response {
@@ -128,7 +128,7 @@ index 2800d05..e770e8b 100644
              // A song the catalogue holds no LOSSLESS copy of is what the backfill
              // EXISTS for — and the trigger is now the CATALOGUE, not the client's
              // request.
-@@ -8800,6 +8808,40 @@ fn tier_satisfied(rows: &[Value], quality: &str) -> bool {
+@@ -8800,6 +8808,46 @@ fn tier_satisfied(rows: &[Value], quality: &str) -> bool {
      }
  }
  
@@ -147,9 +147,13 @@ index 2800d05..e770e8b 100644
 +    rows.iter().any(|row| {
 +        let title = normalize(&str_at(row, "title"));
 +        let credits = str_at(row, "artist");
-+        let artist = normalize(credits.split([',', '&', ';']).next().unwrap_or(""));
-+        !title.is_empty() && !artist.is_empty()
-+            && (query == format!("{artist} {title}") || query == format!("{title} {artist}"))
++        let lead_artist = normalize(credits.split([',', '&', ';']).next().unwrap_or(""));
++        let full_credits = normalize(&credits);
++        !title.is_empty()
++            && [lead_artist, full_credits].iter().any(|artist| {
++                !artist.is_empty()
++                    && (query == format!("{artist} {title}") || query == format!("{title} {artist}"))
++            })
 +            && tier_satisfied(std::slice::from_ref(row), quality)
 +    })
 +}
@@ -162,6 +166,8 @@ index 2800d05..e770e8b 100644
 +        "format": "flac", "duration": 214, "size": 28_000_000,
 +    })];
 +    assert!(local_lossless_match(&rows, "Calvin Harris One Kiss", "LOSSLESS"));
++    assert!(local_lossless_match(&rows, "One Kiss Calvin Harris Dua Lipa", "LOSSLESS"));
++    assert!(!local_lossless_match(&rows, "One Kiss Calvin Harris Different Artist", "LOSSLESS"));
 +    assert!(!local_lossless_match(&rows, "One Kiss", "LOSSLESS"));
 +    assert!(!local_lossless_match(&rows, "Calvin Harris One Kiss Remix", "LOSSLESS"));
 +}
