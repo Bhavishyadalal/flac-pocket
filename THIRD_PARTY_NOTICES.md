@@ -19,3 +19,8 @@ PencariMovie Downloader bundles or can be packaged with third-party software. Ea
 ## User responsibility
 
 Users and redistributors should review bundled third-party license files before redistributing modified release packages.
+
+
+## FLAC Pocket container
+
+The Docker build in this repository compiles the pinned Rust upstream with its Cargo lockfile. The PHP/Composer and other legacy notices above describe upstream distribution variants, not a claim that those components are bundled into this container. The upstream license and notice files remain included in the image. Rust dependencies and Alpine runtime packages retain their respective licenses; review their actual versions and notices for any redistribution.

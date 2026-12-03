@@ -12,9 +12,9 @@ async function request(path, method = 'GET', data) {
     method, cache:'no-store',
     ...(data && {headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)}),
   });
-  const body = await response.json();
-  if (!response.ok) {
-    const error = new Error(body.error || body.message || 'Request failed.');
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body || typeof body !== 'object') {
+    const error = new Error(body?.error || body?.message || `Request failed (${response.status}).`);
     error.status = response.status;
     throw error;
   }
@@ -24,9 +24,14 @@ async function request(path, method = 'GET', data) {
 function showSignIn() {
   signIn.hidden = false;
   manage.hidden = true;
+  list.replaceChildren();
+  const value = document.getElementById('render-value');
+  value.value = '';
+  value.hidden = true;
 }
 
 function render({sources, renderValue}) {
+  if (!Array.isArray(sources) || typeof renderValue !== 'string') throw new Error('Invalid source configuration response.');
   const value = document.getElementById("render-value");
   value.value = renderValue;
   value.hidden = true;
@@ -80,11 +85,11 @@ signIn.addEventListener('submit', async event => {
   button.disabled = true;
   try {
     await request('/api/auth/login', 'POST', {password:password.value});
-    password.value = '';
     await initialize();
   } catch (error) {
     report(error);
   } finally {
+    password.value = '';
     button.disabled = false;
   }
 });
@@ -108,6 +113,7 @@ add.addEventListener('submit', async event => {
 
 document.getElementById('copy-render').addEventListener('click', async () => {
   const value = document.getElementById('render-value');
+  if (manage.hidden || !value.value) return;
   try {
     await navigator.clipboard.writeText(value.value);
     status.textContent = 'Render value copied.';

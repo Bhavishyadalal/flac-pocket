@@ -32,3 +32,8 @@ Open **Keep-alive setup** on the homepage and copy the health URL. Set your cron
 The Dockerfile builds the upstream commit in [upstream-revision](upstream-revision), applies [the Rust patch](patches/flac-pocket.patch), and embeds the frontend from [public/pocket](public/pocket). The original `/m/<token>/manifest.json` and `/<token>/music/manifest.json` paths remain available for existing installations. The root `/manifest.json` still serves the original video addon. The music manifest declares `"allowDownloads": 1` for clients that can save direct audio files.
 
 The upstream source is MIT-licensed. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+
+## Maintenance and deployment checks
+
+The container health check and Render health check use the same existing `/health` route. A successful response establishes process liveness only, not upstream availability or audio readiness. Existing health URLs, addon routes, credentials and stream range handling are unchanged. Keep a private backup of the source configuration and use a persistent `/data` disk where supported. Do not treat periodic requests as a guarantee of persistence or uptime. Monitor your hosting limits, and use only authorized sources. Signed media links are time-limited bearer links: keep them private and do not log or publish them. The upstream revision and Rust lockfile are pinned, but the base image tags are not digest-pinned; validate a clean build before changing base images.
