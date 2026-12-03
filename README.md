@@ -1,6 +1,6 @@
 # FLAC Pocket
 
-A personal music addon for BitChord and Eclipse Music, built on [PencariMovie Server](https://github.com/aiskendi/pencarimovie-server). The homepage is a music player with search, source filtering, playback and an install link. Open **Server settings** when you need the original dashboard.
+A personal music addon for Pippo and compatible players including BitChord and Eclipse Music, built on [PencariMovie Server](https://github.com/aiskendi/pencarimovie-server). The homepage is a music player with search, source filtering, playback and an install link. Open **Server settings** when you need the original dashboard.
 
 ## Deploy on Render
 
@@ -37,3 +37,7 @@ The upstream source is MIT-licensed. See [LICENSE](LICENSE) and [THIRD_PARTY_NOT
 ## Maintenance and deployment checks
 
 The container health check and Render health check use the same existing `/health` route. A successful response establishes process liveness only, not upstream availability or audio readiness. Existing health URLs, addon routes, credentials and stream range handling are unchanged. Keep a private backup of the source configuration and use a persistent `/data` disk where supported. Do not treat periodic requests as a guarantee of persistence or uptime. Monitor your hosting limits, and use only authorized sources. Signed media links are time-limited bearer links: keep them private and do not log or publish them. The upstream revision and Rust lockfile are pinned, but the base image tags are not digest-pinned; validate a clean build before changing base images.
+
+## December 3, 2026 maintenance checkpoint
+
+[Maintenance commit 7834a3d](https://github.com/Bhavishyadalal/flac-pocket/commit/7834a3da7216cf138823a1e5744b97507b10c740) adds container liveness monitoring, source-settings validation, safer administrative error handling and private configuration handling, plus updated third-party notices. The owner reported a successful Render deployment. No Rust playback patch or existing addon route was changed. Source changes do not eliminate external catalogue or Telegram outages, ephemeral hosting storage, ticket lifetime, resource limits, or unpinned container image tags. These remain documented risks; playback validation was not performed during this maintenance pass.
