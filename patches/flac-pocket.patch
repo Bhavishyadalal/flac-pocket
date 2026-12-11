@@ -200,7 +200,7 @@ new file mode 100644
 index 0000000..1dedd3d
 --- /dev/null
 +++ b/src/pocket_external.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,306 @@
 +use std::{collections::HashSet, net::{IpAddr, SocketAddr}, time::Duration};
 +
 +use serde::{Deserialize, Serialize};
@@ -320,7 +320,10 @@ index 0000000..1dedd3d
 +            .redirect(reqwest::redirect::Policy::none())
 +            .resolve_to_addrs(&host, &addrs).build().ok()?;
 +        let mut response = client.get(url).header("Accept", "application/json")
-+            .send().await.ok()?.error_for_status().ok()?;
++            .send().await.ok()?;
++        // Redirects are intentionally not followed, including redirect bodies that look like JSON.
++        if !response.status().is_success() { return None; }
++        if response.content_length().is_some_and(|len| len > MAX_JSON as u64) { return None; }
 +        let mut data = Vec::new();
 +        while let Some(chunk) = response.chunk().await.ok()? {
 +            if data.len() + chunk.len() > MAX_JSON {
@@ -444,14 +447,32 @@ index 0000000..1dedd3d
 +    let mut url = endpoint(&normalize(&source.base).ok()?, &["stream", &raw])?;
 +    url.query_pairs_mut().append_pair("quality", &requested_quality(quality));
 +    let data = get_json(url).await?;
-+    if data["encrypted"].as_bool() == Some(true) { return None; }
-+    let url = parse_https(data["url"].as_str()?)?;
++    if !data.is_object() || data["preview"].as_bool() == Some(true)
++        || data["isPreview"].as_bool() == Some(true) || data["sample"].as_bool() == Some(true)
++    { return None; }
++    match &data["encrypted"] {
++        Value::Null | Value::Bool(false) => {},
++        Value::String(value) if value.eq_ignore_ascii_case("false") || value.eq_ignore_ascii_case("none") => {},
++        _ => return None,
++    }
++    let raw_url = data["url"].as_str()?;
++    if ["previewUrl", "preview_url"].iter().any(|field| data[*field].as_str() == Some(raw_url)) {
++        return None;
++    }
++    let url = parse_https(raw_url)?;
++    if url.fragment().is_some() { return None; }
 +    tokio::time::timeout(Duration::from_secs(2), target(&url)).await.ok()??;
-+    let format = data["format"].as_str().unwrap_or("");
-+    let mime = data["mimeType"].as_str().unwrap_or("");
-+    if (!format.is_empty() && !crate::music::is_audio(format))
++    // External sources must return direct audio; do not silently treat manifests as files.
++    if data["manifest"].as_str().is_some_and(|value| !value.eq_ignore_ascii_case("none")) {
++        return None;
++    }
++    let format = data["format"].as_str().unwrap_or("").trim().to_ascii_lowercase();
++    let mime = data["mimeType"].as_str().unwrap_or("").split(';').next()
++        .unwrap_or("").trim().to_ascii_lowercase();
++    if (!format.is_empty() && !crate::music::is_audio(&format))
 +        || (!mime.is_empty() && !mime.starts_with("audio/"))
 +    { return None; }
++    if format.is_empty() && mime.is_empty() { return None; }
 +    Some(json!({"url":url.as_str(),"format":format,"mimeType":mime,"encrypted":false}))
 +}
 +
